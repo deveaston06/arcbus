@@ -139,7 +139,7 @@ public:
     void enableHotPlugAlert(int8_t pin, uint32_t debounceMs = 20,
                             uint8_t addrStart = 0x10, uint8_t addrEnd = 0x70);
 #elif defined(ARC_PLATFORM_ATTINY85)
-    void setRetryAndTimingParameters(uint8_t retries, uint8_t debounceMs, uint8_t slotMs = 6, uint16_t slotPoolMs = 1350);
+    void setRetryAndTimingParameters(uint8_t retries, uint32_t debounceMs, uint8_t slotMs = 6, uint16_t slotPoolMs = 1350);
     void enableHotPlugAlert(int8_t pin, uint32_t debounceMs = 20,
                         uint8_t addrStart = 0x20, uint8_t addrEnd = 0x47);
 #endif
