@@ -14,34 +14,14 @@ ARCBus::ARCBus(TwoWire* wirePort)
         _sclPin(22),
         _frequency(100000),
         _alertPin(-1),
-        _hotPlugAddrStart(0x10),
-        _hotPlugAddrEnd(0x70),
-        _eepromBegun(false),
-#elif defined(ARC_PLATFORM_RP2040)
-ARCBus::ARCBus(TwoWire* wirePort)
-    :   _wirePort(wirePort),
-        _sdaPin(0),
-        _sclPin(1),
-        _frequency(100000),
-        _alertPin(-1),
-        _hotPlugAddrStart(0x10),
-        _hotPlugAddrEnd(0x70),
-        _eepromBegun(false),
-#elif defined(ARC_PLATFORM_ATTINY85)
-    ARCBus::ARCBus()
-    :   _alertPin(-1),
-        _slotMs(6),
-        _slotPoolMs(6),
-        _staggerArmed(false),
-        _staggerReady(false),
-        _nodeStaggerTargetMs(0),
-        _staggerStartMs(0),
-        _hotPlugAddrStart(0x20),
-        _hotPlugAddrEnd(0x47),
-#endif
         _retryCount(3),
         _debounceMs(20),
         _isSlave(false),
+        _eepromUdidEnabled(false),
+        _eepromUdidOffset(0),
+        _eepromAddrEnabled(false),
+        _eepromAddrOffset(0),
+        _eepromBegun(false),
         _slaveAddr(ARC_ADDR_DEFAULT),
         _addressResolved(false),
         _hotPlugAlertPin(-1),
@@ -49,14 +29,71 @@ ARCBus::ARCBus(TwoWire* wirePort)
         _alertLowSinceMs(0),
         _alertTimingActive(false),
         _hotPlugTriggeredForLow(false),
+        _hotPlugAddrStart(0x10),
+        _hotPlugAddrEnd(0x70),
         _hotPlugRetryIntervalMs(500),
-        _eepromAddrEnabled(false),
-        _eepromAddrOffset(0),
-        _eepromUdidEnabled(false),
-        _eepromUdidOffset(0),
         _deviceCount(0),
         _userOnReceive(nullptr),
-        _userOnRequest(nullptr) {
+        _userOnRequest(nullptr)
+#elif defined(ARC_PLATFORM_RP2040)
+ARCBus::ARCBus(TwoWire* wirePort)
+    :   _wirePort(wirePort),
+        _sdaPin(0),
+        _sclPin(1),
+        _frequency(100000),
+        _alertPin(-1),
+        _retryCount(3),
+        _debounceMs(20),
+        _isSlave(false),
+        _eepromUdidEnabled(false),
+        _eepromUdidOffset(0),
+        _eepromAddrEnabled(false),
+        _eepromAddrOffset(0),
+        _eepromBegun(false),
+        _slaveAddr(ARC_ADDR_DEFAULT),
+        _addressResolved(false),
+        _hotPlugAlertPin(-1),
+        _hotPlugDebounceMs(20),
+        _alertLowSinceMs(0),
+        _alertTimingActive(false),
+        _hotPlugTriggeredForLow(false),
+        _hotPlugAddrStart(0x10),
+        _hotPlugAddrEnd(0x70),
+        _hotPlugRetryIntervalMs(500),
+        _deviceCount(0),
+        _userOnReceive(nullptr),
+        _userOnRequest(nullptr)
+#elif defined(ARC_PLATFORM_ATTINY85)
+ARCBus::ARCBus()
+    :   _alertPin(-1),
+        _retryCount(3),
+        _debounceMs(20),
+        _isSlave(false),
+        _slotMs(6),
+        _slotPoolMs(6),
+        _eepromUdidEnabled(false),
+        _eepromUdidOffset(0),
+        _eepromAddrEnabled(false),
+        _eepromAddrOffset(0),
+        _slaveAddr(ARC_ADDR_DEFAULT),
+        _addressResolved(false),
+        _staggerArmed(false),
+        _staggerReady(false),
+        _nodeStaggerTargetMs(0),
+        _staggerStartMs(0),
+        _hotPlugAlertPin(-1),
+        _hotPlugDebounceMs(20),
+        _alertLowSinceMs(0),
+        _alertTimingActive(false),
+        _hotPlugTriggeredForLow(false),
+        _hotPlugAddrStart(0x20),
+        _hotPlugAddrEnd(0x47),
+        _hotPlugRetryIntervalMs(500),
+        _deviceCount(0),
+        _userOnReceive(nullptr),
+        _userOnRequest(nullptr)
+#endif
+{
     memset(_localUdid, 0, sizeof(_localUdid));
     memset(_devices, 0, sizeof(_devices));
     activeInstance = this;
@@ -183,7 +220,7 @@ void ARCBus::setRetryParameters(uint8_t retries, uint32_t debounceMs) {
     _debounceMs = debounceMs;
 }
 #elif defined(ARC_PLATFORM_ATTINY85)
-void ARCBus::setRetryAndTimingParameters(uint8_t retries, uint8_t debounceMs, uint8_t slotMs, uint16_t slotPoolMs) {
+void ARCBus::setRetryAndTimingParameters(uint8_t retries, uint32_t debounceMs, uint8_t slotMs, uint16_t slotPoolMs) {
     _retryCount = retries;
     _debounceMs = debounceMs;
     _slotMs = (slotMs == 0) ? 1 : slotMs;
