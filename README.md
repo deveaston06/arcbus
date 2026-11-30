@@ -63,7 +63,7 @@ arcbus/
 
 ## Quick Start (PlatformIO)
 
-Add `ARCBus` to your `platformio.ini` (via Git URL before publishing or Registry handle after `pio pkg publish`):
+Add `ARCBus` to your `platformio.ini`:
 
 ```ini
 [env:esp32dev]
