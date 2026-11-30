@@ -1,0 +1,724 @@
+#include "arc_bus.h"
+#include <string.h>
+
+volatile uint8_t ARCBus::_rxBuf[ARC_RX_BUF_SIZE];
+volatile size_t ARCBus::_rxLen = 0;
+volatile bool ARCBus::_rxFlag = false;
+
+static ARCBus* activeInstance = nullptr;
+
+#if defined(ARC_PLATFORM_ESP32)
+ARCBus::ARCBus(TwoWire* wirePort)
+    :   _wirePort(wirePort),
+        _sdaPin(21),
+        _sclPin(22),
+        _frequency(100000),
+        _alertPin(-1),
+        _hotPlugAddrStart(0x10),
+        _hotPlugAddrEnd(0x70),
+        _eepromBegun(false),
+#elif defined(ARC_PLATFORM_RP2040)
+ARCBus::ARCBus(TwoWire* wirePort)
+    :   _wirePort(wirePort),
+        _sdaPin(0),
+        _sclPin(1),
+        _frequency(100000),
+        _alertPin(-1),
+        _hotPlugAddrStart(0x10),
+        _hotPlugAddrEnd(0x70),
+        _eepromBegun(false),
+#elif defined(ARC_PLATFORM_ATTINY85)
+    ARCBus::ARCBus()
+    :   _alertPin(-1),
+        _slotMs(6),
+        _slotPoolMs(6),
+        _staggerArmed(false),
+        _staggerReady(false),
+        _nodeStaggerTargetMs(0),
+        _staggerStartMs(0),
+        _hotPlugAddrStart(0x20),
+        _hotPlugAddrEnd(0x47),
+#endif
+        _retryCount(3),
+        _debounceMs(20),
+        _isSlave(false),
+        _slaveAddr(ARC_ADDR_DEFAULT),
+        _addressResolved(false),
+        _hotPlugAlertPin(-1),
+        _hotPlugDebounceMs(20),
+        _alertLowSinceMs(0),
+        _alertTimingActive(false),
+        _hotPlugTriggeredForLow(false),
+        _hotPlugRetryIntervalMs(500),
+        _eepromAddrEnabled(false),
+        _eepromAddrOffset(0),
+        _eepromUdidEnabled(false),
+        _eepromUdidOffset(0),
+        _deviceCount(0),
+        _userOnReceive(nullptr),
+        _userOnRequest(nullptr) {
+    memset(_localUdid, 0, sizeof(_localUdid));
+    memset(_devices, 0, sizeof(_devices));
+    activeInstance = this;
+}
+
+#if defined(ARC_PLATFORM_ESP32) 
+void ARCBus::begin(uint8_t sdaPin, uint8_t sclPin, uint32_t frequency) {
+    _isSlave = false;
+    _sdaPin = sdaPin;
+    _sclPin = sclPin;
+    _frequency = frequency;
+    activeInstance = this;
+
+    _wirePort->end();
+    _wirePort->begin((int)_sdaPin, (int)_sclPin, _frequency);
+}
+
+void ARCBus::begin(uint8_t sdaPin, uint8_t sclPin, uint8_t slaveAddress, bool alreadyResolved, uint32_t frequency) {
+    _isSlave = true;
+    _sdaPin = sdaPin;
+    _sclPin = sclPin;
+    _frequency = frequency;
+    _slaveAddr = slaveAddress;
+    _addressResolved = alreadyResolved;
+    activeInstance = this;
+
+    _wirePort->end();
+    _wirePort->begin(_slaveAddr, (int)_sdaPin, (int)_sclPin, _frequency);
+    _wirePort->onReceive(onReceiveISR);
+    _wirePort->onRequest(onRequestISR);
+}
+#elif defined(ARC_PLATFORM_RP2040)
+void ARCBus::begin(uint8_t sdaPin, uint8_t sclPin, uint32_t frequency) {
+    _isSlave = false;
+    _sdaPin = sdaPin;
+    _sclPin = sclPin;
+    _frequency = frequency;
+    activeInstance = this;
+
+    _wirePort->end();
+    _wirePort->setSDA(_sdaPin);
+    _wirePort->setSCL(_sclPin);
+    _wirePort->begin();
+    _wirePort->setClock(_frequency);
+}
+
+void ARCBus::begin(uint8_t sdaPin, uint8_t sclPin, uint8_t slaveAddress, bool alreadyResolved, uint32_t frequency) {
+    _isSlave = true;
+    _sdaPin = sdaPin;
+    _sclPin = sclPin;
+    _frequency = frequency;
+    _slaveAddr = slaveAddress;
+    _addressResolved = alreadyResolved;
+    activeInstance = this;
+
+    _wirePort->end();
+    _wirePort->setSDA(_sdaPin);
+    _wirePort->setSCL(_sclPin);
+    _wirePort->begin(_slaveAddr);
+    _wirePort->setClock(_frequency);
+    _wirePort->onReceive(onReceiveISR);
+    _wirePort->onRequest(onRequestISR);
+}
+#elif defined(ARC_PLATFORM_ATTINY85)
+void ARCBus::beginMaster() {
+    _isSlave = false;
+    activeInstance = this;
+    Wire.begin();
+}
+
+void ARCBus::beginSlave(uint8_t slaveAddress, bool alreadyResolved) {
+    _isSlave = true;
+    _slaveAddr = slaveAddress;
+    _addressResolved = alreadyResolved;
+    _staggerArmed = false;
+    _staggerReady = alreadyResolved;
+    activeInstance = this;
+
+    Wire.begin(_slaveAddr);
+    Wire.onReceive(onReceiveISR);
+    Wire.onRequest(onRequestISR);
+}
+#endif
+
+void ARCBus::rebindSlaveAddress(uint8_t addr) {
+    _slaveAddr = addr;
+    activeInstance = this;
+#if defined(ARC_PLATFORM_ESP32)
+    _wirePort->end();
+    _wirePort->begin(_slaveAddr, (int)_sdaPin, (int)_sclPin, _frequency);
+    _wirePort->onReceive(onReceiveISR);
+    _wirePort->onRequest(onRequestISR);
+#elif defined(ARC_PLATFORM_RP2040)
+    _wirePort->end();
+    _wirePort->setSDA(_sdaPin);
+    _wirePort->setSCL(_sclPin);
+    _wirePort->begin(_slaveAddr);
+    _wirePort->setClock(_frequency);
+    _wirePort->onReceive(onReceiveISR);
+    _wirePort->onRequest(onRequestISR);
+#elif defined(ARC_PLATFORM_ATTINY85)
+    Wire.end();
+    Wire.begin(_slaveAddr);
+    Wire.onReceive(onReceiveISR);
+    Wire.onRequest(onRequestISR);
+#endif
+}
+
+void ARCBus::attachAlertPin(int8_t pin) {
+    _alertPin = pin;
+    if (_alertPin >= 0) {
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+        pinMode(_alertPin, INPUT);
+#elif defined(ARC_PLATFORM_ATTINY85)
+        DDRB &= ~(1 << _alertPin);
+        PORTB &= ~(1 << _alertPin);
+#endif
+    }
+}
+
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+void ARCBus::setRetryParameters(uint8_t retries, uint32_t debounceMs) {
+    _retryCount = retries;
+    _debounceMs = debounceMs;
+}
+#elif defined(ARC_PLATFORM_ATTINY85)
+void ARCBus::setRetryAndTimingParameters(uint8_t retries, uint8_t debounceMs, uint8_t slotMs, uint16_t slotPoolMs) {
+    _retryCount = retries;
+    _debounceMs = debounceMs;
+    _slotMs = (slotMs == 0) ? 1 : slotMs;
+    _slotPoolMs = (slotPoolMs < _slotMs) ? _slotMs : slotPoolMs;
+}
+#endif
+
+#if defined(ARC_PLATFORM_ATTINY85)
+uint16_t ARCBus::computeStaggerDelayMs() const {
+    uint16_t slotCount = _slotPoolMs / _slotMs;
+    if (slotCount == 0) slotCount = 1;
+    uint16_t serialLow = ((uint16_t)_localUdid[6] << 8) | _localUdid[7];
+    uint16_t slotIndex = serialLow % slotCount;
+    return (slotIndex + 1) * _slotMs;
+}
+#endif
+
+void ARCBus::enableHotPlugAlert(int8_t pin, uint32_t debounceMs,
+                                uint8_t addrStart, uint8_t addrEnd) {
+    _hotPlugAlertPin = pin;
+    _hotPlugDebounceMs = debounceMs;
+    _hotPlugAddrStart = addrStart;
+    _hotPlugAddrEnd = addrEnd;
+    _alertTimingActive = false;
+    _hotPlugTriggeredForLow = false;
+    if (_hotPlugAlertPin >= 0) {
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+        pinMode(_hotPlugAlertPin, INPUT);
+#elif defined(ARC_PLATFORM_ATTINY85)
+        DDRB &= ~(1 << _hotPlugAlertPin);
+        PORTB &= ~(1 << _hotPlugAlertPin);
+#endif
+    }
+}
+
+void ARCBus::assertAlert() {
+    if (_alertPin < 0) return;
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    digitalWrite(_alertPin, LOW);
+    pinMode(_alertPin, OUTPUT);
+#elif defined(ARC_PLATFORM_ATTINY85)
+    PORTB &= ~(1 << _alertPin);
+    DDRB |= (1 << _alertPin);
+#endif
+}
+
+void ARCBus::releaseAlert() {
+    if (_alertPin < 0) return;
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    pinMode(_alertPin, INPUT); // Hi-Z; relies on external pull-up
+#elif defined(ARC_PLATFORM_ATTINY85)
+    DDRB &= ~(1 << _alertPin);
+    PORTB &= ~(1 << _alertPin);
+#endif
+}
+
+bool ARCBus::isValidUdid(const uint8_t candidate[ARC_UDID_SIZE]) const {
+    bool allFF = true;
+    bool all00 = true;
+    for (size_t i = 0; i < ARC_UDID_SIZE; i++) {
+        if (candidate[i] != 0xFF) allFF = false;
+        if (candidate[i] != 0x00) all00 = false;
+    }
+    return (!allFF && !all00);
+}
+
+#if defined(ARC_PLATFORM_ESP32)
+bool ARCBus::ensureEepromBegun(size_t eepromSize) {
+    if (!_eepromBegun) {
+        _eepromBegun = EEPROM.begin((eepromSize < ARC_EEPROM_SIZE) ? ARC_EEPROM_SIZE : eepromSize);
+    }
+    return _eepromBegun;
+}
+#elif defined(ARC_PLATFORM_RP2040)
+bool ARCBus::ensureEepromBegun(size_t eepromSize) {
+    if (!_eepromBegun) {
+        _eepromBegun = true;
+        EEPROM.begin((eepromSize < ARC_EEPROM_SIZE) ? ARC_EEPROM_SIZE : eepromSize);
+    }
+    return _eepromBegun;
+}
+#endif
+
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+void ARCBus::enablePersistentUdid(int udidOffset, size_t eepromSize) {
+    _eepromUdidOffset = udidOffset;
+    _eepromUdidEnabled = ensureEepromBegun(eepromSize);
+}
+#elif defined(ARC_PLATFORM_ATTINY85)
+void ARCBus::enablePersistentUdid(int udidOffset) {
+    _eepromUdidOffset = udidOffset;
+    _eepromUdidEnabled = true;
+}
+#endif
+
+bool ARCBus::loadPersistentUdid(uint8_t outUdid[ARC_UDID_SIZE]) {
+    if (!_eepromUdidEnabled) {
+        return false;
+    }
+
+    uint8_t buf[ARC_UDID_SIZE];
+    for (size_t i = 0; i < ARC_UDID_SIZE; i++) {
+        buf[i] = EEPROM.read(_eepromUdidOffset + static_cast<int>(i));
+    }
+
+    if (!isValidUdid(buf)) {
+        return false;
+    }
+
+    memcpy(_localUdid, buf, ARC_UDID_SIZE);
+    if (outUdid != nullptr) {
+        memcpy(outUdid, buf, ARC_UDID_SIZE);
+    }
+
+    return true;
+}
+
+void ARCBus::savePersistentUdid(const uint8_t udid[ARC_UDID_SIZE]) {
+    if (!_eepromUdidEnabled || !isValidUdid(udid)) {
+        return;
+    }
+    
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    bool changed = false;
+    for (size_t i = 0; i < ARC_UDID_SIZE; i++) {
+        if (EEPROM.read(_eepromUdidOffset + static_cast<int>(i)) != udid[i]) {
+            EEPROM.write(_eepromUdidOffset + static_cast<int>(i), udid[i]);
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        EEPROM.commit();
+    }
+#elif defined(ARC_PLATFORM_ATTINY85)
+    for (size_t i = 0; i < ARC_UDID_SIZE; i++) {
+        if (EEPROM.read(_eepromUdidOffset + static_cast<int>(i)) != udid[i]) {
+            EEPROM.write(_eepromUdidOffset + static_cast<int>(i), udid[i]);
+        }
+    }
+#endif
+
+    memcpy(_localUdid, udid, ARC_UDID_SIZE);
+}
+
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+void ARCBus::enablePersistentAddress(int eepromOffset, size_t eepromSize) {
+    _eepromAddrOffset = eepromOffset;
+    _eepromAddrEnabled = ensureEepromBegun(eepromSize);
+}
+#elif defined(ARC_PLATFORM_ATTINY85)
+void ARCBus::enablePersistentAddress(int eepromOffset) {
+    _eepromAddrOffset = eepromOffset;
+    _eepromAddrEnabled = true;
+}
+#endif
+
+uint8_t ARCBus::loadPersistentAddress(uint8_t fallbackAddr) {
+    if (!_eepromAddrEnabled) {
+        return fallbackAddr;
+    }
+    uint8_t stored = EEPROM.read(_eepromAddrOffset);
+    if (stored >= 0x08 && stored <= 0x77 && stored != ARC_ADDR_DEFAULT) {
+        _slaveAddr = stored;
+        _addressResolved = true;
+#if defined(ARC_PLATFORM_ATTINY85)
+        _staggerReady = true;
+#endif
+        return stored;
+    }
+    return fallbackAddr;
+}
+
+void ARCBus::saveSlaveAddrToEEPROM(uint8_t addr) {
+    if (!_eepromAddrEnabled) {
+        return;
+    }
+
+    if (addr < 0x08 || addr > 0x77 || addr == ARC_ADDR_DEFAULT) {
+        return;
+    }
+
+    if (EEPROM.read(_eepromAddrOffset) != addr) {
+        EEPROM.write(_eepromAddrOffset, addr);
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+        EEPROM.commit();
+#endif
+    }
+}
+
+void ARCBus::clearPersistentAddressInEEPROM() {
+    if (!_eepromAddrEnabled) {
+        return;
+    }
+    
+    if (EEPROM.read(_eepromAddrOffset) != 0xFF) {
+        EEPROM.write(_eepromAddrOffset, 0xFF);
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+        EEPROM.commit();
+#endif
+    }
+}
+
+void ARCBus::setUDID(const uint8_t udid[ARC_UDID_SIZE]) {
+    memcpy(_localUdid, udid, ARC_UDID_SIZE);
+}
+
+uint8_t ARCBus::allocateAddress(uint8_t startAddr, uint8_t endAddr) {
+    for (uint8_t candidate = startAddr; candidate <= endAddr; candidate++) {
+        if (candidate == ARC_ADDR_DEFAULT) continue;
+        bool inUse = false;
+        for (uint8_t i = 0; i < _deviceCount; i++) {
+            if (_devices[i].active && _devices[i].assignedAddr == candidate) {
+                inUse = true;
+                break;
+            }
+        }
+        if (!inUse) return candidate;
+    }
+    return 0x00;
+}
+
+static uint8_t sendUdidCommand(ARCBus* bus, uint8_t targetAddr, ARCArpCommand cmd,
+                              const uint8_t udid[ARC_UDID_SIZE]) {
+    if (!bus || !udid) return 1;
+    uint8_t pkt[1 + ARC_UDID_SIZE];
+    pkt[0] = static_cast<uint8_t>(cmd);
+    memcpy(&pkt[1], udid, ARC_UDID_SIZE);
+    return bus->transmit(targetAddr, pkt, sizeof(pkt));
+}
+
+uint8_t ARCBus::resetAllSlave() {
+    uint8_t cmd = ARC_CMD_RESET_ALL;
+    uint8_t status = 0;
+    for (uint8_t i = 0; i < _deviceCount; i++) {
+        if (_devices[i].active) {
+            if (transmit(_devices[i].assignedAddr, &cmd, 1) != 0) {
+                status = 1;
+            }
+        }
+    }
+    _deviceCount = 0;
+    transmit(ARC_ADDR_DEFAULT, &cmd, 1); // Best-effort for any unrecorded nodes on 0x55
+    return status;
+}
+
+uint8_t ARCBus::resetOneSlave(uint8_t targetAddr, const uint8_t udid[ARC_UDID_SIZE]) {
+    return sendUdidCommand(this, targetAddr, ARC_CMD_RESET_ONE, udid);
+}
+
+uint8_t ARCBus::savePersistentSlave(uint8_t targetAddr, const uint8_t udid[ARC_UDID_SIZE]) {
+    return sendUdidCommand(this, targetAddr, ARC_CMD_SAVE_PERSISTENT, udid);
+}
+
+uint8_t ARCBus::undoPersistentSlave(uint8_t targetAddr, const uint8_t udid[ARC_UDID_SIZE]) {
+    return sendUdidCommand(this, targetAddr, ARC_CMD_UNDO_PERSISTENT, udid);
+}
+
+bool ARCBus::assignNextUnassignedSlave(uint8_t addrStart, uint8_t addrEnd, bool& outPoolExhausted) {
+    outPoolExhausted = false;
+    if (_deviceCount >= ARC_MAX_ARP_DEVICES) {
+        return false;
+    }
+
+    uint8_t newAddr = allocateAddress(addrStart, addrEnd);
+    if (newAddr == 0x00) {
+        outPoolExhausted = true;
+        return false;
+    }
+
+    uint8_t udidBuf[ARC_UDID_SIZE];
+    uint8_t got = request(ARC_ADDR_DEFAULT, udidBuf, ARC_UDID_SIZE);
+    if (got < ARC_UDID_SIZE) {
+        return false;
+    }
+
+    uint8_t assignPkt[1 + ARC_UDID_SIZE + 1];
+    assignPkt[0] = ARC_CMD_ASSIGN_ADDR;
+    memcpy(&assignPkt[1], udidBuf, ARC_UDID_SIZE);
+    assignPkt[1 + ARC_UDID_SIZE] = newAddr;
+
+    if (transmit(ARC_ADDR_DEFAULT, assignPkt, sizeof(assignPkt)) != 0) {
+        return false;
+    }
+
+    ARCDeviceRecord& rec = _devices[_deviceCount++];
+    memcpy(rec.udid, udidBuf, ARC_UDID_SIZE);
+    rec.assignedAddr = newAddr;
+    rec.active = true;
+
+    delay(5);
+    return true;
+}
+
+uint8_t ARCBus::runEnumeration(uint8_t addrStart, uint8_t addrEnd, uint16_t round2WaitMs) {
+    resetAllSlave();
+    _deviceCount = 0;
+    return enumerateUnassigned(addrStart, addrEnd, round2WaitMs);
+}
+
+uint8_t ARCBus::enumerateUnassigned(uint8_t addrStart, uint8_t addrEnd, uint16_t round2WaitMs) {
+    bool poolExhausted = false;
+    uint8_t cycle = 0;
+
+    while (cycle < ARC_MAX_ARP_DEVICES && _deviceCount < ARC_MAX_ARP_DEVICES) {
+        if (!assignNextUnassignedSlave(addrStart, addrEnd, poolExhausted)) break;
+        cycle++;
+    }
+
+    if (poolExhausted || _deviceCount >= ARC_MAX_ARP_DEVICES) return _deviceCount;
+    if (allocateAddress(addrStart, addrEnd) == 0x00) return _deviceCount;
+
+    uint8_t enableCmd = ARC_CMD_ENABLE_STAGGER_ARP;
+    if (transmit(ARC_ADDR_DEFAULT, &enableCmd, 1) != 0) return _deviceCount;
+
+    if (round2WaitMs > 0) {
+        delay(round2WaitMs);
+    }
+
+    cycle = 0;
+    while (cycle < ARC_MAX_ARP_DEVICES && _deviceCount < ARC_MAX_ARP_DEVICES) {
+        if (!assignNextUnassignedSlave(addrStart, addrEnd, poolExhausted)) break;
+        cycle++;
+    }
+
+    return _deviceCount;
+}
+
+bool ARCBus::getDevice(uint8_t index, ARCDeviceRecord& out) const {
+    if (index >= _deviceCount || !_devices[index].active) {
+        return false;
+    }
+    out = _devices[index];
+    return true;
+}
+
+uint8_t ARCBus::transmit(uint8_t address, const uint8_t* data, size_t len) {
+    for (uint8_t attempt = 0; attempt < _retryCount; attempt++) {
+        if (_alertPin >= 0 && digitalRead(_alertPin) == LOW) {
+            delay(_debounceMs);
+            continue;
+        }
+
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+        _wirePort->beginTransmission(address);
+        _wirePort->write(data, len);
+        if (_wirePort->endTransmission() == 0) {
+            return 0;
+        }
+#elif defined(ARC_PLATFORM_ATTINY85)
+        Wire.beginTransmission(address);
+        Wire.write(const_cast<uint8_t*>(data), len);
+        if (Wire.endTransmission() == 0) {
+            return 0;
+        }
+#endif
+        delayMicroseconds(500);
+    }
+    return 1;
+}
+
+
+uint8_t ARCBus::request(uint8_t address, uint8_t* buffer, size_t len) {
+    for (uint8_t attempt = 0; attempt < _retryCount; attempt++) {
+        if (_alertPin >= 0 && digitalRead(_alertPin) == LOW) {
+            delay(_debounceMs);
+            continue;
+        }
+
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+        size_t received = _wirePort->requestFrom(address, len);
+        if (received >= len) {
+            for (size_t i = 0; i < len; i++) {
+                buffer[i] = _wirePort->read();
+            }
+            return static_cast<uint8_t>(received);
+        }
+
+        while (_wirePort->available()) {
+            _wirePort->read();
+        }
+#elif defined(ARC_PLATFORM_ATTINY85)
+        uint8_t received = Wire.requestFrom(address, len);
+        if (received >= len) {
+            for (uint8_t i = 0; i < len; i++) {
+                buffer[i] = Wire.read();
+            }
+            return received;
+        }
+        while (Wire.available()) {
+            Wire.read();
+        }
+#endif
+        delayMicroseconds(500);
+    }
+    return 0;
+}
+
+void ARCBus::update() {
+    if (_hotPlugAlertPin >= 0 && !_isSlave) {
+        if (digitalRead(_hotPlugAlertPin) == LOW) {
+            uint32_t now = millis();
+            if (!_hotPlugTriggeredForLow) {
+                if (!_alertTimingActive) {
+                    _alertTimingActive = true;
+                    _alertLowSinceMs = now;
+                } else if ((uint32_t)(now - _alertLowSinceMs) >= _hotPlugDebounceMs) {
+                    _alertTimingActive = false;
+                    _hotPlugTriggeredForLow = true;
+
+                    uint8_t beforeCount = _deviceCount;
+                    uint8_t afterCount = enumerateUnassigned(_hotPlugAddrStart, _hotPlugAddrEnd);
+                    if (afterCount == beforeCount) {
+                        _hotPlugTriggeredForLow = false;
+                        _alertTimingActive = true;
+                        _alertLowSinceMs = now + _hotPlugRetryIntervalMs - _hotPlugDebounceMs;
+                    }
+                }
+            }
+        } else {
+            _alertTimingActive = false;
+            _hotPlugTriggeredForLow = false;
+        }
+    }
+
+    if (_isSlave) {
+#if defined(ARC_PLATFORM_ATTINY85)
+        // Non-blocking stagger timer check
+        if (!_addressResolved && _staggerArmed && !_staggerReady) {
+            if ((uint16_t)(millis() - _staggerStartMs) >= _nodeStaggerTargetMs) {
+                _staggerArmed = false;
+                _staggerReady = true;
+                assertAlert(); // Ready for master ARP poll
+            }
+        }
+#endif
+        if (_rxFlag) {
+            noInterrupts();
+            uint8_t cmd = _rxBuf[0];
+            uint8_t len = _rxLen;
+            bool isAssign = (len >= (1 + ARC_UDID_SIZE + 1));
+            uint8_t assignedAddr = isAssign ? _rxBuf[1 + ARC_UDID_SIZE] : 0;
+            bool hasUdid = (len >= (1 + ARC_UDID_SIZE));
+            bool udidMatch = hasUdid &&
+                            (memcmp((const void*)&_rxBuf[1], _localUdid, ARC_UDID_SIZE) == 0);
+            _rxFlag = false;
+            interrupts();
+
+            if (cmd == ARC_CMD_RESET_ALL) {
+                _addressResolved = false;
+#if defined(ARC_PLATFORM_ATTINY85)
+                _staggerArmed = false;
+                _staggerReady = false;
+#endif
+                rebindSlaveAddress(ARC_ADDR_DEFAULT);
+                assertAlert();
+            } else if (cmd == ARC_CMD_RESET_ONE && udidMatch) {
+                _addressResolved = false;
+#if defined(ARC_PLATFORM_ATTINY85)
+                _staggerArmed = false;
+                _staggerReady = false;
+#endif
+                rebindSlaveAddress(ARC_ADDR_DEFAULT);
+                assertAlert();
+            } else if (cmd == ARC_CMD_ASSIGN_ADDR && !_addressResolved && isAssign && udidMatch) {
+                _addressResolved = true;
+#if defined(ARC_PLATFORM_ATTINY85)
+                _staggerArmed = false;
+                _staggerReady = true;
+#endif
+                rebindSlaveAddress(assignedAddr);
+                releaseAlert();
+            } else if (cmd == ARC_CMD_SAVE_PERSISTENT && udidMatch) {
+                if (_addressResolved && _slaveAddr != ARC_ADDR_DEFAULT) {
+                    saveSlaveAddrToEEPROM(_slaveAddr);
+                }
+            } else if (cmd == ARC_CMD_UNDO_PERSISTENT && udidMatch) {
+                clearPersistentAddressInEEPROM();
+            }
+#if defined(ARC_PLATFORM_ATTINY85)
+            else if (cmd == ARC_CMD_ENABLE_STAGGER_ARP) {
+                if (!_addressResolved && !_staggerArmed && !_staggerReady) {
+                    _nodeStaggerTargetMs = computeStaggerDelayMs();
+                    _staggerStartMs = millis();
+                    _staggerArmed = true;
+                }
+            }
+#endif
+        }
+    }
+}
+
+void ARCBus::onReceive(void (*handler)(int)) {
+    _userOnReceive = handler;
+}
+
+void ARCBus::onRequest(void (*handler)()) {
+    _userOnRequest = handler;
+}
+
+void ARCBus::onReceiveISR(int numBytes) {
+    if (!activeInstance) return;
+    _rxLen = 0;
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    while (activeInstance->_wirePort->available() && _rxLen < sizeof(_rxBuf)) {
+        _rxBuf[_rxLen++] = activeInstance->_wirePort->read();
+    }
+#elif defined(ARC_PLATFORM_ATTINY85)
+    while (Wire.available() && _rxLen < sizeof(_rxBuf)) {
+        _rxBuf[_rxLen++] = Wire.read();
+    }
+#endif
+    _rxFlag = true;
+
+    if (activeInstance->_userOnReceive) {
+        activeInstance->_userOnReceive(numBytes);
+    }
+}
+
+void ARCBus::onRequestISR() {
+    if (!activeInstance) return;
+    
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    if (activeInstance->_slaveAddr == ARC_ADDR_DEFAULT && !activeInstance->_addressResolved) {
+        activeInstance->_wirePort->write(activeInstance->_localUdid, ARC_UDID_SIZE);
+        return;
+    }
+#elif defined(ARC_PLATFORM_ATTINY85)
+    if (activeInstance->_slaveAddr == ARC_ADDR_DEFAULT && !activeInstance->_addressResolved && activeInstance->_staggerReady) {
+        Wire.write(activeInstance->_localUdid, ARC_UDID_SIZE);
+        return;
+    }
+#endif
+
+    if (activeInstance->_userOnRequest) {
+        activeInstance->_userOnRequest();
+    }
+}

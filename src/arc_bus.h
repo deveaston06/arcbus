@@ -1,0 +1,201 @@
+#ifndef ARC_BUS_H
+#define ARC_BUS_H
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <EEPROM.h>
+
+#define ARC_UDID_SIZE        9
+#define ARC_ADDR_DEFAULT     0x55
+
+#if defined(__AVR_ATtiny85__)
+  #define ARC_PLATFORM_ATTINY85 1
+  #define ARC_MAX_ARP_DEVICES  4
+  #define ARC_RX_BUF_SIZE      12
+#elif defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+  #define ARC_PLATFORM_ESP32    1
+  #define ARC_MAX_ARP_DEVICES  16
+  #define ARC_RX_BUF_SIZE      32
+  #define ARC_EEPROM_SIZE      64
+#elif defined(ARDUINO_ARCH_RP2040) || defined(TARGET_RP2040) || defined(PICO_RP2040)
+  #define ARC_PLATFORM_RP2040   1
+  #define ARC_MAX_ARP_DEVICES  16
+  #define ARC_RX_BUF_SIZE      32
+  #define ARC_EEPROM_SIZE      64
+#else
+  #error "ARCBus: Unsupported target MCU. Supported targets: ATtiny85, ESP32, RP2040."
+#endif
+
+enum ARCArpCommand : uint8_t {
+    ARC_CMD_ENABLE_STAGGER_ARP  = 0x01,
+    ARC_CMD_ASSIGN_ADDR         = 0x02,
+    ARC_CMD_RESET_ALL           = 0x03,
+    ARC_CMD_RESET_ONE           = 0x04,
+    ARC_CMD_SAVE_PERSISTENT     = 0x05,
+    ARC_CMD_UNDO_PERSISTENT     = 0x06,
+};
+
+struct ARCDeviceRecord {
+    uint8_t udid[ARC_UDID_SIZE];
+    uint8_t assignedAddr;
+    bool active;
+};
+
+class ARCBus {
+private:
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    TwoWire* _wirePort;
+    uint8_t _sdaPin;
+    uint8_t _sclPin;
+    uint32_t _frequency;
+#elif defined(ARC_PLATFORM_ATTINY85)
+    // ATtiny85 uses Wire directly and keeps RAM usage minimal
+#endif
+
+    int8_t _alertPin;
+    uint8_t _retryCount;
+    uint32_t _debounceMs;
+    bool _isSlave;
+#if defined(ARC_PLATFORM_ATTINY85)
+    uint8_t _slotMs;
+    uint16_t _slotPoolMs;
+#endif
+
+    uint8_t _localUdid[ARC_UDID_SIZE];
+
+    // Optional EEPROM persistence state
+    bool _eepromUdidEnabled;
+    int _eepromUdidOffset;
+
+    bool _eepromAddrEnabled;
+    int _eepromAddrOffset;
+
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    bool _eepromBegun;
+    bool ensureEepromBegun(size_t eepromSize);
+#endif 
+
+    uint8_t _slaveAddr;
+    bool _addressResolved;
+
+#if defined(ARC_PLATFORM_ATTINY85)
+    // Gated stagger state (armed only after ARC_CMD_ENABLE_STAGGER_ARP)
+    bool _staggerArmed;
+    bool _staggerReady;
+    uint16_t _nodeStaggerTargetMs;
+    uint32_t _staggerStartMs;
+#endif
+
+    // Optional hot-plug ALERT state
+    int8_t _hotPlugAlertPin;
+    uint32_t _hotPlugDebounceMs;
+    uint32_t _alertLowSinceMs;
+    bool _alertTimingActive;
+    bool _hotPlugTriggeredForLow;
+    uint8_t _hotPlugAddrStart;
+    uint8_t _hotPlugAddrEnd;
+    uint16_t _hotPlugRetryIntervalMs;
+
+    ARCDeviceRecord _devices[ARC_MAX_ARP_DEVICES];
+    uint8_t _deviceCount;
+
+    static volatile uint8_t _rxBuf[ARC_RX_BUF_SIZE];
+    static volatile size_t _rxLen;
+    static volatile bool _rxFlag;
+
+    void (*_userOnReceive)(int);
+    void (*_userOnRequest)();
+
+    static void onReceiveISR(int numBytes);
+    static void onRequestISR();
+
+
+#if defined(ARC_PLATFORM_ATTINY85)
+    uint16_t computeStaggerDelayMs() const;
+#endif
+    void rebindSlaveAddress(uint8_t addr);
+    uint8_t allocateAddress(uint8_t startAddr, uint8_t endAddr);
+    void saveSlaveAddrToEEPROM(uint8_t addr);
+    bool assignNextUnassignedSlave(uint8_t addrStart, uint8_t addrEnd, bool& outPoolExhausted);
+    bool isValidUdid(const uint8_t candidate[ARC_UDID_SIZE]) const;
+
+public:
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    explicit ARCBus(TwoWire* wirePort = &Wire);
+
+    void begin(uint8_t sdaPin, uint8_t sclPin, uint32_t frequency = 100000);
+    void begin(uint8_t sdaPin, uint8_t sclPin, uint8_t slaveAddress = ARC_ADDR_DEFAULT, bool alreadyResolved = false, uint32_t frequency = 100000);
+#elif defined(ARC_PLATFORM_ATTINY85)
+    ARCBus();
+
+    void beginMaster();
+    void beginSlave(uint8_t slaveAddress = ARC_ADDR_DEFAULT, bool alreadyResolved = false);
+#endif
+
+    void attachAlertPin(int8_t pin);
+
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    void setRetryParameters(uint8_t retries, uint32_t debounceMs);
+    void enableHotPlugAlert(int8_t pin, uint32_t debounceMs = 20,
+                            uint8_t addrStart = 0x10, uint8_t addrEnd = 0x70);
+#elif defined(ARC_PLATFORM_ATTINY85)
+    void setRetryAndTimingParameters(uint8_t retries, uint8_t debounceMs, uint8_t slotMs = 6, uint16_t slotPoolMs = 1350);
+    void enableHotPlugAlert(int8_t pin, uint8_t debounceMs = 20,
+                        uint8_t addrStart = 0x20, uint8_t addrEnd = 0x47);
+#endif
+
+    void assertAlert();
+    void releaseAlert();
+
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    void enablePersistentUdid(int udidOffset, size_t eepromSize = ARC_EEPROM_SIZE);
+    bool loadPersistentUdid(uint8_t outUdid[ARC_UDID_SIZE]);
+    void savePersistentUdid(const uint8_t udid[ARC_UDID_SIZE]);
+
+    // Opt-in persistent slave address storage
+    void enablePersistentAddress(int eepromOffset = 0, size_t eepromSize = ARC_EEPROM_SIZE);
+    uint8_t loadPersistentAddress(uint8_t fallbackAddr = ARC_ADDR_DEFAULT);
+    void clearPersistentAddressInEEPROM();
+#elif defined(ARC_PLATFORM_ATTINY85)
+    void enablePersistentUdid(int udidOffset);
+    bool loadPersistentUdid(uint8_t outUdid[ARC_UDID_SIZE]);
+    void savePersistentUdid(const uint8_t udid[ARC_UDID_SIZE]);
+
+    void enablePersistentAddress(int eepromOffset = 0);
+    uint8_t loadPersistentAddress(uint8_t fallbackAddr = ARC_ADDR_DEFAULT);
+    void clearPersistentAddressInEEPROM();
+#endif
+
+    void setUDID(const uint8_t udid[ARC_UDID_SIZE]);
+
+    uint8_t resetAllSlave();
+    uint8_t resetOneSlave(uint8_t targetAddr, const uint8_t udid[ARC_UDID_SIZE]);
+    uint8_t savePersistentSlave(uint8_t targetAddr, const uint8_t udid[ARC_UDID_SIZE]);
+    uint8_t undoPersistentSlave(uint8_t targetAddr, const uint8_t udid[ARC_UDID_SIZE]);
+
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    uint8_t runEnumeration(uint8_t addrStart = 0x10, uint8_t addrEnd = 0x70, uint16_t round2WaitMs = 100);
+    uint8_t enumerateUnassigned(uint8_t addrStart = 0x10, uint8_t addrEnd = 0x70, uint16_t round2WaitMs = 100);
+#elif defined(ARC_PLATFORM_ATTINY85)
+    uint8_t runEnumeration(uint8_t addrStart = 0x20, uint8_t addrEnd = 0x47, uint16_t round2WaitMs = 100);
+    uint8_t enumerateUnassigned(uint8_t addrStart = 0x20, uint8_t addrEnd = 0x47, uint16_t round2WaitMs = 100);
+#endif
+
+    uint8_t getDeviceCount() const { return _deviceCount; }
+    bool getDevice(uint8_t index, ARCDeviceRecord& out) const;
+
+    uint8_t transmit(uint8_t address, const uint8_t* data, size_t len);
+    uint8_t request(uint8_t address, uint8_t* buffer, size_t len);
+
+    void update();
+    void onReceive(void (*handler)(int));
+    void onRequest(void (*handler)());
+
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    TwoWire* getPort() { return _wirePort; }
+#elif defined(ARC_PLATFORM_ATTINY85)
+    TwoWire* getPort() { return &Wire; }
+#endif
+};
+
+#endif // ARC_BUS_H
