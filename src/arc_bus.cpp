@@ -721,6 +721,35 @@ uint8_t ARCBus::request(uint8_t address, uint8_t* buffer, size_t len) {
     return 0;
 }
 
+bool ARCBus::probe(uint8_t address, uint8_t attempts) {
+    if (attempts == 0) attempts = _retryCount;
+    if (attempts == 0) attempts = 1;
+
+    for (uint8_t a = 0; a < attempts; a++) {
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+        _wirePort->beginTransmission(address);
+        if (_wirePort->endTransmission() == 0) return true;
+#elif defined(ARC_PLATFORM_ATTINY85)
+        Wire.beginTransmission(address);
+        if (Wire.endTransmission() == 0) return true;
+#endif
+        if (a + 1 < attempts) delay(ARC_PROBE_GAP_MS);
+    }
+    return false;
+}
+
+uint8_t ARCBus::refreshDevices() {
+    uint8_t removed = 0;
+    for (uint8_t i = _deviceCount; i-- > 0;) {
+        if (!_devices[i].active) continue;
+        if (!probe(_devices[i].assignedAddr)) {
+            forgetDevice(_devices[i].assignedAddr); // compacts entries above i only
+            removed++;
+        }
+    }
+    return removed;
+}
+
 void ARCBus::update() {
     if (_hotPlugAlertPin >= 0 && !_isSlave) {
         if (digitalRead(_hotPlugAlertPin) == LOW) {

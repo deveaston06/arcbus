@@ -210,6 +210,9 @@ public:
     uint8_t transmit(uint8_t address, const uint8_t* data, size_t len);
     uint8_t request(uint8_t address, uint8_t* buffer, size_t len);
 
+    bool probe(uint8_t address, uint8_t attempts = 0); // 0 uses the retry count
+    uint8_t refreshDevices(); // returns how many were removed
+
     void update();
     void onReceive(void (*handler)(int));
     void onRequest(void (*handler)());
