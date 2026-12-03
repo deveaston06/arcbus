@@ -7,6 +7,7 @@
 
 #define ARC_UDID_SIZE        9
 #define ARC_ADDR_DEFAULT     0x55
+#define ARC_PROBE_GAP_MS     5
 
 #if defined(__AVR_ATtiny85__)
   #define ARC_PLATFORM_ATTINY85 1
