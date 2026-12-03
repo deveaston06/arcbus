@@ -96,6 +96,7 @@ ARCBus::ARCBus()
 {
     memset(_localUdid, 0, sizeof(_localUdid));
     memset(_devices, 0, sizeof(_devices));
+    memset(_reservations, 0, sizeof(_reservations));
     activeInstance = this;
 }
 
@@ -428,17 +429,25 @@ void ARCBus::setUDID(const uint8_t udid[ARC_UDID_SIZE]) {
     memcpy(_localUdid, udid, ARC_UDID_SIZE);
 }
 
+bool ARCBus::isAddrInUse(uint8_t addr) const {
+    for (uint8_t i = 0; i < _deviceCount; i++) {
+        if (_devices[i].active && _devices[i].assignedAddr == addr) return true;
+    }
+    return false;
+}
+
+bool ARCBus::isAddrReserved(uint8_t addr) const {
+    for (uint8_t i = 0; i < ARC_MAX_RESERVATIONS; i++) {
+        if (_reservations[i].active && _reservations[i].addr == addr) return true;
+    }
+    return false;
+}
+
 uint8_t ARCBus::allocateAddress(uint8_t startAddr, uint8_t endAddr) {
     for (uint8_t candidate = startAddr; candidate <= endAddr; candidate++) {
         if (candidate == ARC_ADDR_DEFAULT) continue;
-        bool inUse = false;
-        for (uint8_t i = 0; i < _deviceCount; i++) {
-            if (_devices[i].active && _devices[i].assignedAddr == candidate) {
-                inUse = true;
-                break;
-            }
-        }
-        if (!inUse) return candidate;
+        if (isAddrInUse(candidate) || isAddrReserved(candidate)) continue;
+        return candidate;
     }
     return 0x00;
 }
@@ -467,6 +476,66 @@ uint8_t ARCBus::resetAllSlave() {
     return status;
 }
 
+bool ARCBus::forgetDevice(uint8_t assignedAddr) {
+    for (uint8_t i = 0; i < _deviceCount; i++) {
+        if (_devices[i].active && _devices[i].assignedAddr == assignedAddr) {
+            for (uint8_t j = i; j + 1 < _deviceCount; j++) {
+                _devices[j] = _devices[j + 1];
+            }
+            _deviceCount--;
+            memset(&_devices[_deviceCount], 0, sizeof(ARCDeviceRecord));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ARCBus::reserveAddress(const uint8_t udid[ARC_UDID_SIZE], uint8_t addr) {
+    if (addr < 0x08 || addr > 0x77 || addr == ARC_ADDR_DEFAULT) return false;
+
+    for (uint8_t i = 0; i < ARC_MAX_RESERVATIONS; i++) {
+        if (_reservations[i].active && memcmp(_reservations[i].udid, udid, ARC_UDID_SIZE) == 0) {
+            if (_reservations[i].addr != addr && isAddrReserved(addr)) return false;
+            _reservations[i].addr = addr;
+            return true;
+        }
+    }
+
+    if (isAddrReserved(addr)) return false; // another UDID owns it
+
+    for (uint8_t i = 0; i < ARC_MAX_RESERVATIONS; i++) {
+        if (!_reservations[i].active) {
+            memcpy(_reservations[i].udid, udid, ARC_UDID_SIZE);
+            _reservations[i].addr = addr;
+            _reservations[i].active = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ARCBus::releaseReservation(const uint8_t udid[ARC_UDID_SIZE]) {
+    for (uint8_t i = 0; i < ARC_MAX_RESERVATIONS; i++) {
+        if (_reservations[i].active && memcmp(_reservations[i].udid, udid, ARC_UDID_SIZE) == 0) {
+            _reservations[i].active = false;
+            return;
+        }
+    }
+}
+
+void ARCBus::clearReservations() {
+    memset(_reservations, 0, sizeof(_reservations));
+}
+
+uint8_t ARCBus::getReservedAddress(const uint8_t udid[ARC_UDID_SIZE]) const {
+    for (uint8_t i = 0; i < ARC_MAX_RESERVATIONS; i++) {
+        if (_reservations[i].active && memcmp(_reservations[i].udid, udid, ARC_UDID_SIZE) == 0) {
+            return _reservations[i].addr;
+        }
+    }
+    return 0x00;
+}
+
 uint8_t ARCBus::resetOneSlave(uint8_t targetAddr, const uint8_t udid[ARC_UDID_SIZE]) {
     return sendUdidCommand(this, targetAddr, ARC_CMD_RESET_ONE, udid);
 }
@@ -485,16 +554,26 @@ bool ARCBus::assignNextUnassignedSlave(uint8_t addrStart, uint8_t addrEnd, bool&
         return false;
     }
 
-    uint8_t newAddr = allocateAddress(addrStart, addrEnd);
-    if (newAddr == 0x00) {
-        outPoolExhausted = true;
-        return false;
-    }
-
     uint8_t udidBuf[ARC_UDID_SIZE];
     uint8_t got = request(ARC_ADDR_DEFAULT, udidBuf, ARC_UDID_SIZE);
     if (got < ARC_UDID_SIZE) {
         return false;
+    }
+
+    if (!isValidUdid(udidBuf)) { // was defined but never used
+        return false;
+    }
+
+    uint8_t newAddr = getReservedAddress(udidBuf);
+    if (newAddr != 0x00 && isAddrInUse(newAddr)) {
+        newAddr = 0x00; // squatter still there, fall back
+    }
+    if (newAddr == 0x00) {
+        newAddr = allocateAddress(addrStart, addrEnd);
+        if (newAddr == 0x00) {
+            outPoolExhausted = true;
+            return false;
+        }
     }
 
     uint8_t assignPkt[1 + ARC_UDID_SIZE + 1];
@@ -758,4 +837,11 @@ void ARCBus::onRequestISR() {
     if (activeInstance->_userOnRequest) {
         activeInstance->_userOnRequest();
     }
+}
+
+size_t ARCBus::copyLastRx(uint8_t* dst, size_t maxLen) {
+    size_t n = _rxLen;
+    if (n > maxLen) n = maxLen;
+    for (size_t i = 0; i < n; i++) dst[i] = _rxBuf[i];
+    return n;
 }

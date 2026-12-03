@@ -26,6 +26,18 @@
   #error "ARCBus: Unsupported target MCU. Supported targets: ATtiny85, ESP32, RP2040."
 #endif
 
+#if defined(ARC_PLATFORM_ATTINY85)
+  #define ARC_MAX_RESERVATIONS 1
+#else
+  #define ARC_MAX_RESERVATIONS 16
+#endif
+
+struct ARCReservation {
+    uint8_t udid[ARC_UDID_SIZE];
+    uint8_t addr;
+    bool active;
+};
+
 enum ARCArpCommand : uint8_t {
     ARC_CMD_ENABLE_STAGGER_ARP  = 0x01,
     ARC_CMD_ASSIGN_ADDR         = 0x02,
@@ -119,6 +131,10 @@ private:
     bool assignNextUnassignedSlave(uint8_t addrStart, uint8_t addrEnd, bool& outPoolExhausted);
     bool isValidUdid(const uint8_t candidate[ARC_UDID_SIZE]) const;
 
+    ARCReservation _reservations[ARC_MAX_RESERVATIONS];
+    bool isAddrInUse(uint8_t addr) const;
+    bool isAddrReserved(uint8_t addr) const;
+
 public:
 #if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
     explicit ARCBus(TwoWire* wirePort = &Wire);
@@ -168,6 +184,13 @@ public:
 
     void setUDID(const uint8_t udid[ARC_UDID_SIZE]);
 
+    bool forgetDevice(uint8_t assignedAddr);
+    bool reserveAddress(const uint8_t udid[ARC_UDID_SIZE], uint8_t addr);
+    void releaseReservation(const uint8_t udid[ARC_UDID_SIZE]);
+    void clearReservations();
+    uint8_t getReservedAddress(const uint8_t udid[ARC_UDID_SIZE]) const; // 0x00 if none
+    uint8_t applyReservations();
+
     uint8_t resetAllSlave();
     uint8_t resetOneSlave(uint8_t targetAddr, const uint8_t udid[ARC_UDID_SIZE]);
     uint8_t savePersistentSlave(uint8_t targetAddr, const uint8_t udid[ARC_UDID_SIZE]);
@@ -196,6 +219,10 @@ public:
 #elif defined(ARC_PLATFORM_ATTINY85)
     TwoWire* getPort() { return &Wire; }
 #endif
+
+    bool isResolved() const { return _addressResolved; }
+    uint8_t getSlaveAddress() const { return _slaveAddr; }
+    static size_t copyLastRx(uint8_t* dst, size_t maxLen);
 };
 
 #endif // ARC_BUS_H
