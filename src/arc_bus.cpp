@@ -536,6 +536,29 @@ uint8_t ARCBus::getReservedAddress(const uint8_t udid[ARC_UDID_SIZE]) const {
     return 0x00;
 }
 
+uint8_t ARCBus::applyReservations() {
+    uint8_t evicted = 0;
+    for (uint8_t r = 0; r < ARC_MAX_RESERVATIONS; r++) {
+        if (!_reservations[r].active) continue;
+
+        uint8_t i = 0;
+        while (i < _deviceCount) {
+            bool sameUdid = memcmp(_devices[i].udid, _reservations[r].udid, ARC_UDID_SIZE) == 0;
+            bool wrongAddr = sameUdid && _devices[i].assignedAddr != _reservations[r].addr;
+            bool squatter = !sameUdid && _devices[i].assignedAddr == _reservations[r].addr;
+
+            if (_devices[i].active && (wrongAddr || squatter)) {
+                resetOneSlave(_devices[i].assignedAddr, _devices[i].udid);
+                forgetDevice(_devices[i].assignedAddr); // compacts, so do not advance i
+                evicted++;
+            } else {
+                i++;
+            }
+        }
+    }
+    return evicted;
+}
+
 uint8_t ARCBus::resetOneSlave(uint8_t targetAddr, const uint8_t udid[ARC_UDID_SIZE]) {
     return sendUdidCommand(this, targetAddr, ARC_CMD_RESET_ONE, udid);
 }

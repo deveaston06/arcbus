@@ -1,6 +1,6 @@
 {
   "name": "ARCBus",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "A cross-platform Arduino I2C bus library with UDID-based address resolution, two-round enumeration (arbitrated Round 1 + gated stagger Round 2 for non-arbitrating nodes), shared `ALERT` hot-plugging, and opt-in EEPROM persistence for ESP32, RP2040, and ATtiny85",
   "keywords": ["i2c", "hotplug", "arp", "persistent-address", "non-Arbitrating", "esp32", "rp2040", "attiny85"],
   "frameworks": "arduino",
