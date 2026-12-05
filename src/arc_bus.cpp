@@ -854,16 +854,17 @@ void ARCBus::onRequest(void (*handler)()) {
 
 void ARCBus::onReceiveISR(int numBytes) {
     if (!activeInstance) return;
-    _rxLen = 0;
+    size_t n = 0;
 #if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
-    while (activeInstance->_wirePort->available() && _rxLen < sizeof(_rxBuf)) {
-        _rxBuf[_rxLen++] = activeInstance->_wirePort->read();
+    while (activeInstance->_wirePort->available() && n < sizeof(_rxBuf)) {
+        _rxBuf[n++] = activeInstance->_wirePort->read();
     }
 #elif defined(ARC_PLATFORM_ATTINY85)
-    while (Wire.available() && _rxLen < sizeof(_rxBuf)) {
-        _rxBuf[_rxLen++] = Wire.read();
+    while (Wire.available() && n < sizeof(_rxBuf)) {
+        _rxBuf[n++] = Wire.read();
     }
 #endif
+    _rxLen = n;
     _rxFlag = true;
 
     if (activeInstance->_userOnReceive) {
