@@ -31,7 +31,7 @@ ARCBus::ARCBus(TwoWire* wirePort)
         _hotPlugTriggeredForLow(false),
         _hotPlugAddrStart(0x10),
         _hotPlugAddrEnd(0x70),
-        _hotPlugRetryIntervalMs(500),
+        _hotPlugRetryIntervalMs(2000),
         _deviceCount(0),
         _userOnReceive(nullptr),
         _userOnRequest(nullptr)
@@ -59,7 +59,7 @@ ARCBus::ARCBus(TwoWire* wirePort)
         _hotPlugTriggeredForLow(false),
         _hotPlugAddrStart(0x10),
         _hotPlugAddrEnd(0x70),
-        _hotPlugRetryIntervalMs(500),
+        _hotPlugRetryIntervalMs(2000),
         _deviceCount(0),
         _userOnReceive(nullptr),
         _userOnRequest(nullptr)
@@ -70,7 +70,7 @@ ARCBus::ARCBus()
         _debounceMs(20),
         _isSlave(false),
         _slotMs(6),
-        _slotPoolMs(6),
+        _slotPoolMs(600),
         _eepromUdidEnabled(false),
         _eepromUdidOffset(0),
         _eepromAddrEnabled(false),
@@ -88,7 +88,7 @@ ARCBus::ARCBus()
         _hotPlugTriggeredForLow(false),
         _hotPlugAddrStart(0x20),
         _hotPlugAddrEnd(0x47),
-        _hotPlugRetryIntervalMs(500),
+        _hotPlugRetryIntervalMs(2000),
         _deviceCount(0),
         _userOnReceive(nullptr),
         _userOnRequest(nullptr)
@@ -97,6 +97,7 @@ ARCBus::ARCBus()
     memset(_localUdid, 0, sizeof(_localUdid));
     memset(_devices, 0, sizeof(_devices));
     memset(_reservations, 0, sizeof(_reservations));
+    _idleHook = nullptr;
     activeInstance = this;
 }
 
@@ -171,6 +172,7 @@ void ARCBus::beginSlave(uint8_t slaveAddress, bool alreadyResolved) {
     _addressResolved = alreadyResolved;
     _staggerArmed = false;
     _staggerReady = alreadyResolved;
+    _staggerRound = 0xFF;
     activeInstance = this;
 
     Wire.begin(_slaveAddr);
@@ -230,12 +232,17 @@ void ARCBus::setRetryAndTimingParameters(uint8_t retries, uint32_t debounceMs, u
 #endif
 
 #if defined(ARC_PLATFORM_ATTINY85)
-uint16_t ARCBus::computeStaggerDelayMs() const {
+uint16_t ARCBus::computeStaggerDelayMs(uint8_t round) const {
     uint16_t slotCount = _slotPoolMs / _slotMs;
     if (slotCount == 0) slotCount = 1;
     uint16_t serialLow = ((uint16_t)_localUdid[6] << 8) | _localUdid[7];
-    uint16_t slotIndex = serialLow % slotCount;
-    return (slotIndex + 1) * _slotMs;
+    if (round != 0) {
+        serialLow += (uint16_t)round * 0x9E37u;
+        serialLow ^= serialLow >> 7;
+        serialLow *= 0x2F6Bu;
+        serialLow ^= serialLow >> 9;
+    }
+    return ((serialLow % slotCount) + 1) * _slotMs;
 }
 #endif
 
@@ -571,84 +578,83 @@ uint8_t ARCBus::undoPersistentSlave(uint8_t targetAddr, const uint8_t udid[ARC_U
     return sendUdidCommand(this, targetAddr, ARC_CMD_UNDO_PERSISTENT, udid);
 }
 
-bool ARCBus::assignNextUnassignedSlave(uint8_t addrStart, uint8_t addrEnd, bool& outPoolExhausted) {
-    outPoolExhausted = false;
-    if (_deviceCount >= ARC_MAX_ARP_DEVICES) {
-        return false;
-    }
+ARCAssignResult ARCBus::assignNextUnassignedSlave(uint8_t addrStart, uint8_t addrEnd) {
+    if (_deviceCount >= ARC_MAX_ARP_DEVICES) return ARC_ASSIGN_FULL;
 
-    uint8_t udidBuf[ARC_UDID_SIZE];
-    uint8_t got = request(ARC_ADDR_DEFAULT, udidBuf, ARC_UDID_SIZE);
-    if (got < ARC_UDID_SIZE) {
-        return false;
-    }
+    uint8_t udid[ARC_UDID_SIZE];
+    if (!readUdidOnce(udid)) return ARC_ASSIGN_IDLE;
 
-    if (!isValidUdid(udidBuf)) { // was defined but never used
-        return false;
-    }
-
-    uint8_t newAddr = getReservedAddress(udidBuf);
-    if (newAddr != 0x00 && isAddrInUse(newAddr)) {
-        newAddr = 0x00; // squatter still there, fall back
-    }
+    uint8_t newAddr = getReservedAddress(udid);
+    if (newAddr != 0x00 && isAddrInUse(newAddr)) newAddr = 0x00;
     if (newAddr == 0x00) {
         newAddr = allocateAddress(addrStart, addrEnd);
-        if (newAddr == 0x00) {
-            outPoolExhausted = true;
-            return false;
-        }
+        if (newAddr == 0x00) return ARC_ASSIGN_FULL;
     }
 
-    uint8_t assignPkt[1 + ARC_UDID_SIZE + 1];
-    assignPkt[0] = ARC_CMD_ASSIGN_ADDR;
-    memcpy(&assignPkt[1], udidBuf, ARC_UDID_SIZE);
-    assignPkt[1 + ARC_UDID_SIZE] = newAddr;
+    uint8_t pkt[1 + ARC_UDID_SIZE + 1];
+    pkt[0] = ARC_CMD_ASSIGN_ADDR;
+    memcpy(&pkt[1], udid, ARC_UDID_SIZE);
+    pkt[1 + ARC_UDID_SIZE] = newAddr;
+    if (transmit(ARC_ADDR_DEFAULT, pkt, sizeof(pkt)) != 0) return ARC_ASSIGN_FAILED;
 
-    if (transmit(ARC_ADDR_DEFAULT, assignPkt, sizeof(assignPkt)) != 0) {
-        return false;
+    // A colliding read matches nobody, so nobody ever answers the new address
+    if (!waitForAddress(newAddr, ARC_VERIFY_TIMEOUT_MS)) {
+        resetOneSlave(newAddr, udid); // best effort cleanup
+        return ARC_ASSIGN_FAILED;
     }
 
-    ARCDeviceRecord& rec = _devices[_deviceCount++];
-    memcpy(rec.udid, udidBuf, ARC_UDID_SIZE);
+    ARCDeviceRecord &rec = _devices[_deviceCount++];
+    memcpy(rec.udid, udid, ARC_UDID_SIZE);
     rec.assignedAddr = newAddr;
     rec.active = true;
-
-    delay(5);
-    return true;
+    return ARC_ASSIGN_OK;
 }
 
-uint8_t ARCBus::runEnumeration(uint8_t addrStart, uint8_t addrEnd, uint16_t round2WaitMs) {
+uint8_t ARCBus::enumerateCore(uint8_t addrStart, uint8_t addrEnd, uint16_t windowMs, uint16_t minMs) {
+    uint8_t round = 0;
+    uint8_t collisions = 0;
+    uint32_t t0 = millis();
+    uint32_t deadline = t0 + windowMs;
+    uint32_t lastArm = t0;
+
+    armStagger(round);
+
+    while ((int32_t)(millis() - deadline) < 0) {
+        runHook();
+        ARCAssignResult r = assignNextUnassignedSlave(addrStart, addrEnd);
+
+        if (r == ARC_ASSIGN_OK) continue;
+        if (r == ARC_ASSIGN_FULL) break;
+
+        if (r == ARC_ASSIGN_FAILED) {
+            if (++collisions > ARC_MAX_COLLISION_ROUNDS) break;
+            armStagger(++round); // new round reshuffles the slots
+            lastArm = millis();
+            deadline = lastArm + windowMs;
+            continue;
+        }
+
+        // Idle: stop when nobody is pulling ALERT, otherwise keep polling
+        if (alertReleased() && (uint32_t)(millis() - t0) >= minMs) break;
+
+        // Late devices (second hot-plug, slow boot) still hear the arm command
+        if ((uint32_t)(millis() - lastArm) >= ARC_REARM_MS) {
+            armStagger(round);
+            lastArm = millis();
+        }
+    }
+    return _deviceCount;
+}
+
+uint8_t ARCBus::runEnumeration(uint8_t addrStart, uint8_t addrEnd, uint16_t windowMs) {
     resetAllSlave();
     _deviceCount = 0;
-    return enumerateUnassigned(addrStart, addrEnd, round2WaitMs);
+    return enumerateCore(addrStart, addrEnd, windowMs, ARC_ENUM_MIN_MS);
 }
 
-uint8_t ARCBus::enumerateUnassigned(uint8_t addrStart, uint8_t addrEnd, uint16_t round2WaitMs) {
-    bool poolExhausted = false;
-    uint8_t cycle = 0;
-
-    while (cycle < ARC_MAX_ARP_DEVICES && _deviceCount < ARC_MAX_ARP_DEVICES) {
-        if (!assignNextUnassignedSlave(addrStart, addrEnd, poolExhausted)) break;
-        cycle++;
-    }
-
-    if (poolExhausted || _deviceCount >= ARC_MAX_ARP_DEVICES) return _deviceCount;
-    if (allocateAddress(addrStart, addrEnd) == 0x00) return _deviceCount;
-
-    uint8_t enableCmd = ARC_CMD_ENABLE_STAGGER_ARP;
-    if (transmit(ARC_ADDR_DEFAULT, &enableCmd, 1) != 0) return _deviceCount;
-
-    if (round2WaitMs > 0) {
-        delay(round2WaitMs);
-    }
-
-    cycle = 0;
-    while (cycle < ARC_MAX_ARP_DEVICES && _deviceCount < ARC_MAX_ARP_DEVICES) {
-        if (!assignNextUnassignedSlave(addrStart, addrEnd, poolExhausted)) break;
-        cycle++;
-    }
-
-    return _deviceCount;
+uint8_t ARCBus::enumerateUnassigned(uint8_t addrStart, uint8_t addrEnd, uint16_t windowMs) {
+    if (alertReleased()) return _deviceCount; // nobody is asking for an address
+    return enumerateCore(addrStart, addrEnd, windowMs, 0);
 }
 
 bool ARCBus::getDevice(uint8_t index, ARCDeviceRecord& out) const {
@@ -721,21 +727,80 @@ uint8_t ARCBus::request(uint8_t address, uint8_t* buffer, size_t len) {
     return 0;
 }
 
+void ARCBus::setIdleHook(ARCIdleHook hook) { _idleHook = hook; }
+
+void ARCBus::runHook() {
+    if (_idleHook) _idleHook();
+}
+
+void ARCBus::waitMs(uint16_t ms) {
+    uint32_t t0 = millis();
+    while ((uint32_t)(millis() - t0) < ms) {
+        runHook();
+        delay(1);
+    }
+}
+
+
+bool ARCBus::probeOnce(uint8_t address) {
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    _wirePort->beginTransmission(address);
+    return _wirePort->endTransmission() == 0;
+#elif defined(ARC_PLATFORM_ATTINY85)
+    Wire.beginTransmission(address);
+    return Wire.endTransmission() == 0;
+#endif
+}
+
 bool ARCBus::probe(uint8_t address, uint8_t attempts) {
     if (attempts == 0) attempts = _retryCount;
     if (attempts == 0) attempts = 1;
-
     for (uint8_t a = 0; a < attempts; a++) {
-#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
-        _wirePort->beginTransmission(address);
-        if (_wirePort->endTransmission() == 0) return true;
-#elif defined(ARC_PLATFORM_ATTINY85)
-        Wire.beginTransmission(address);
-        if (Wire.endTransmission() == 0) return true;
-#endif
-        if (a + 1 < attempts) delay(ARC_PROBE_GAP_MS);
+        if (probeOnce(address)) return true;
+        if (a + 1 < attempts) waitMs(ARC_PROBE_GAP_MS);
     }
     return false;
+}
+
+bool ARCBus::waitForAddress(uint8_t address, uint16_t timeoutMs) {
+    uint32_t t0 = millis();
+    do {
+        if (probeOnce(address)) return true;
+        runHook();
+        delayMicroseconds(300);
+    } while ((uint32_t)(millis() - t0) < timeoutMs);
+    return false;
+}
+
+// One read, no retries: a failed poll must stay cheap
+bool ARCBus::readUdidOnce(uint8_t out[ARC_UDID_SIZE]) {
+    uint8_t addr = ARC_ADDR_DEFAULT;
+    size_t len = ARC_UDID_SIZE;
+#if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
+    size_t got = _wirePort->requestFrom(addr, len);
+    if (got < len) {
+        while (_wirePort->available()) _wirePort->read();
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) out[i] = _wirePort->read();
+#elif defined(ARC_PLATFORM_ATTINY85)
+    uint8_t got = Wire.requestFrom(addr, len);
+    if (got < len) {
+        while (Wire.available()) Wire.read();
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) out[i] = Wire.read();
+#endif
+    return isValidUdid(out);
+}
+
+void ARCBus::armStagger(uint8_t round) {
+    uint8_t pkt[2] = {ARC_CMD_ENABLE_STAGGER_ARP, round};
+    transmit(ARC_ADDR_DEFAULT, pkt, sizeof(pkt));
+}
+
+bool ARCBus::alertReleased() const {
+    return _hotPlugAlertPin >= 0 && digitalRead(_hotPlugAlertPin) == HIGH;
 }
 
 uint8_t ARCBus::refreshDevices() {
@@ -792,6 +857,7 @@ void ARCBus::update() {
             noInterrupts();
             uint8_t cmd = _rxBuf[0];
             uint8_t len = _rxLen;
+            uint8_t arg1 = (len >= 2) ? _rxBuf[1] : 0;
             bool isAssign = (len >= (1 + ARC_UDID_SIZE + 1));
             uint8_t assignedAddr = isAssign ? _rxBuf[1 + ARC_UDID_SIZE] : 0;
             bool hasUdid = (len >= (1 + ARC_UDID_SIZE));
@@ -805,6 +871,7 @@ void ARCBus::update() {
 #if defined(ARC_PLATFORM_ATTINY85)
                 _staggerArmed = false;
                 _staggerReady = false;
+                _staggerRound = 0xFF;
 #endif
                 rebindSlaveAddress(ARC_ADDR_DEFAULT);
                 assertAlert();
@@ -813,6 +880,7 @@ void ARCBus::update() {
 #if defined(ARC_PLATFORM_ATTINY85)
                 _staggerArmed = false;
                 _staggerReady = false;
+                _staggerRound = 0xFF;
 #endif
                 rebindSlaveAddress(ARC_ADDR_DEFAULT);
                 assertAlert();
@@ -833,10 +901,12 @@ void ARCBus::update() {
             }
 #if defined(ARC_PLATFORM_ATTINY85)
             else if (cmd == ARC_CMD_ENABLE_STAGGER_ARP) {
-                if (!_addressResolved && !_staggerArmed && !_staggerReady) {
-                    _nodeStaggerTargetMs = computeStaggerDelayMs();
+                if (!_addressResolved && arg1 != _staggerRound) {
+                    _staggerRound = arg1;
+                    _nodeStaggerTargetMs = computeStaggerDelayMs(arg1);
                     _staggerStartMs = millis();
                     _staggerArmed = true;
+                    _staggerReady = false;
                 }
             }
 #endif
