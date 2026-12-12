@@ -237,6 +237,7 @@ uint16_t ARCBus::computeStaggerDelayMs(uint8_t round) const {
     if (slotCount == 0) slotCount = 1;
     uint16_t serialLow = ((uint16_t)_localUdid[6] << 8) | _localUdid[7];
     if (round != 0) {
+        serialLow ^= ((uint16_t)_localUdid[4] << 8) | _localUdid[5];
         serialLow += (uint16_t)round * 0x9E37u;
         serialLow ^= serialLow >> 7;
         serialLow *= 0x2F6Bu;
@@ -615,8 +616,23 @@ uint8_t ARCBus::enumerateCore(uint8_t addrStart, uint8_t addrEnd, uint16_t windo
     uint8_t collisions = 0;
     uint32_t t0 = millis();
     uint32_t deadline = t0 + windowMs;
-    uint32_t lastArm = t0;
+    // Phase A: devices that arbitrate in hardware answer at once, stagger devices stay silent
+    uint8_t idleReads = 0;
+    while (idleReads < 2 && (int32_t)(millis() - deadline) < 0) {
+        runHook();
+        ARCAssignResult r = assignNextUnassignedSlave(addrStart, addrEnd);
+        if (r == ARC_ASSIGN_IDLE)
+            idleReads++;
+        else if (r == ARC_ASSIGN_OK)
+            idleReads = 0;
+        else if (r == ARC_ASSIGN_FULL)
+            return _deviceCount;
+        else
+            break; // collision: phase B re-arms and retries
+    }
 
+    // Phase B: stagger devices count down their slots
+    uint32_t lastArm = millis();
     armStagger(round);
 
     while ((int32_t)(millis() - deadline) < 0) {
