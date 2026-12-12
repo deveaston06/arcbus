@@ -873,7 +873,9 @@ void ARCBus::update() {
             noInterrupts();
             uint8_t cmd = _rxBuf[0];
             uint8_t len = _rxLen;
+#if defined(ARC_PLATFORM_ATTINY85)
             uint8_t arg1 = (len >= 2) ? _rxBuf[1] : 0;
+#endif
             bool isAssign = (len >= (1 + ARC_UDID_SIZE + 1));
             uint8_t assignedAddr = isAssign ? _rxBuf[1 + ARC_UDID_SIZE] : 0;
             bool hasUdid = (len >= (1 + ARC_UDID_SIZE));
