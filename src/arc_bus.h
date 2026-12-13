@@ -8,6 +8,20 @@
 #define ARC_UDID_SIZE        9
 #define ARC_ADDR_DEFAULT     0x55
 #define ARC_PROBE_GAP_MS     5
+#define ARC_ENUM_WINDOW_MS 800   // must exceed the slaves' MAX_STAGGER_MS
+#define ARC_ENUM_MIN_MS 30       // settle time, runEnumeration() only
+#define ARC_REARM_MS 100
+#define ARC_VERIFY_TIMEOUT_MS 30
+#define ARC_MAX_COLLISION_ROUNDS 4
+
+typedef void (*ARCIdleHook)();
+
+enum ARCAssignResult : uint8_t {
+    ARC_ASSIGN_OK,
+    ARC_ASSIGN_IDLE,    // nobody answered
+    ARC_ASSIGN_FAILED,  // collision, or the new address never answered
+    ARC_ASSIGN_FULL
+};
 
 #if defined(__AVR_ATtiny85__)
   #define ARC_PLATFORM_ATTINY85 1
@@ -124,17 +138,27 @@ private:
 
 
 #if defined(ARC_PLATFORM_ATTINY85)
-    uint16_t computeStaggerDelayMs() const;
+    uint16_t computeStaggerDelayMs(uint8_t round) const;
 #endif
     void rebindSlaveAddress(uint8_t addr);
     uint8_t allocateAddress(uint8_t startAddr, uint8_t endAddr);
     void saveSlaveAddrToEEPROM(uint8_t addr);
-    bool assignNextUnassignedSlave(uint8_t addrStart, uint8_t addrEnd, bool& outPoolExhausted);
+    ARCAssignResult assignNextUnassignedSlave(uint8_t addrStart, uint8_t addrEnd);
     bool isValidUdid(const uint8_t candidate[ARC_UDID_SIZE]) const;
 
     ARCReservation _reservations[ARC_MAX_RESERVATIONS];
     bool isAddrInUse(uint8_t addr) const;
     bool isAddrReserved(uint8_t addr) const;
+
+    ARCIdleHook _idleHook;
+    void runHook();
+    void waitMs(uint16_t ms);
+    bool probeOnce(uint8_t address);
+    bool waitForAddress(uint8_t address, uint16_t timeoutMs);
+    bool readUdidOnce(uint8_t out[ARC_UDID_SIZE]);
+    void armStagger();
+    bool alertReleased() const;
+    uint8_t enumerateCore(uint8_t addrStart, uint8_t addrEnd, uint16_t windowMs, uint16_t minMs);
 
 public:
 #if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
@@ -198,11 +222,11 @@ public:
     uint8_t undoPersistentSlave(uint8_t targetAddr, const uint8_t udid[ARC_UDID_SIZE]);
 
 #if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
-    uint8_t runEnumeration(uint8_t addrStart = 0x10, uint8_t addrEnd = 0x70, uint16_t round2WaitMs = 100);
-    uint8_t enumerateUnassigned(uint8_t addrStart = 0x10, uint8_t addrEnd = 0x70, uint16_t round2WaitMs = 100);
+    uint8_t runEnumeration(uint8_t addrStart = 0x10, uint8_t addrEnd = 0x70, uint16_t windowMs = ARC_ENUM_WINDOW_MS);
+    uint8_t enumerateUnassigned(uint8_t addrStart = 0x10, uint8_t addrEnd = 0x70, uint16_t windowMs = ARC_ENUM_WINDOW_MS);
 #elif defined(ARC_PLATFORM_ATTINY85)
-    uint8_t runEnumeration(uint8_t addrStart = 0x20, uint8_t addrEnd = 0x47, uint16_t round2WaitMs = 100);
-    uint8_t enumerateUnassigned(uint8_t addrStart = 0x20, uint8_t addrEnd = 0x47, uint16_t round2WaitMs = 100);
+    uint8_t runEnumeration(uint8_t addrStart = 0x20, uint8_t addrEnd = 0x47, uint16_t windowMs = ARC_ENUM_WINDOW_MS);
+    uint8_t enumerateUnassigned(uint8_t addrStart = 0x20, uint8_t addrEnd = 0x47, uint16_t windowMs = ARC_ENUM_WINDOW_MS);
 #endif
 
     uint8_t getDeviceCount() const { return _deviceCount; }
@@ -217,6 +241,7 @@ public:
     void update();
     void onReceive(void (*handler)(int));
     void onRequest(void (*handler)());
+    void setIdleHook(ARCIdleHook hook);
 
 #if defined(ARC_PLATFORM_ESP32) || defined(ARC_PLATFORM_RP2040)
     TwoWire* getPort() { return _wirePort; }
