@@ -625,7 +625,8 @@ uint8_t ARCBus::enumerateCore(uint8_t addrStart, uint8_t addrEnd, uint16_t windo
 
     // Phase B: stagger devices count down their slots
     uint32_t lastArm = millis();
-    armStagger();
+    uint8_t enableCmd = ARC_CMD_ENABLE_STAGGER_ARP;
+    transmit(ARC_ADDR_DEFAULT, &enableCmd, 1);
 
     while ((int32_t)(millis() - deadline) < 0) {
         runHook();
@@ -636,9 +637,6 @@ uint8_t ARCBus::enumerateCore(uint8_t addrStart, uint8_t addrEnd, uint16_t windo
 
         if (r == ARC_ASSIGN_FAILED) {
             if (++collisions > ARC_MAX_COLLISION_ROUNDS) break;
-            armStagger(); // new round reshuffles the slots
-            lastArm = millis();
-            deadline = lastArm + windowMs;
             continue;
         }
 
@@ -647,7 +645,7 @@ uint8_t ARCBus::enumerateCore(uint8_t addrStart, uint8_t addrEnd, uint16_t windo
 
         // Late devices (second hot-plug, slow boot) still hear the arm command
         if ((uint32_t)(millis() - lastArm) >= ARC_REARM_MS) {
-            armStagger();
+            transmit(ARC_ADDR_DEFAULT, &enableCmd, 1);
             lastArm = millis();
         }
     }
@@ -802,11 +800,6 @@ bool ARCBus::readUdidOnce(uint8_t out[ARC_UDID_SIZE]) {
     return isValidUdid(out);
 }
 
-void ARCBus::armStagger() {
-    uint8_t pkt[1] = {ARC_CMD_ENABLE_STAGGER_ARP};
-    transmit(ARC_ADDR_DEFAULT, pkt);
-}
-
 bool ARCBus::alertReleased() const {
     return _hotPlugAlertPin >= 0 && digitalRead(_hotPlugAlertPin) == HIGH;
 }
@@ -906,11 +899,10 @@ void ARCBus::update() {
             }
 #if defined(ARC_PLATFORM_ATTINY85)
             else if (cmd == ARC_CMD_ENABLE_STAGGER_ARP) {
-                if (!_addressResolved) {
+                if (!_addressResolved && !_staggerArmed && !_staggerReady) {
                     _nodeStaggerTargetMs = computeStaggerDelayMs();
                     _staggerStartMs = millis();
                     _staggerArmed = true;
-                    _staggerReady = false;
                 }
             }
 #endif

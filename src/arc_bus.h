@@ -156,7 +156,6 @@ private:
     bool probeOnce(uint8_t address);
     bool waitForAddress(uint8_t address, uint16_t timeoutMs);
     bool readUdidOnce(uint8_t out[ARC_UDID_SIZE]);
-    void armStagger();
     bool alertReleased() const;
     uint8_t enumerateCore(uint8_t addrStart, uint8_t addrEnd, uint16_t windowMs, uint16_t minMs);
 
