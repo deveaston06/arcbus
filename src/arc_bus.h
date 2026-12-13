@@ -138,7 +138,7 @@ private:
 
 
 #if defined(ARC_PLATFORM_ATTINY85)
-    uint16_t computeStaggerDelayMs(uint8_t round) const;
+    uint16_t computeStaggerDelayMs() const;
 #endif
     void rebindSlaveAddress(uint8_t addr);
     uint8_t allocateAddress(uint8_t startAddr, uint8_t endAddr);
