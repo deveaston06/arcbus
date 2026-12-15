@@ -10,7 +10,8 @@
 #define ARC_PROBE_GAP_MS     5
 #define ARC_ENUM_WINDOW_MS 800   // must exceed the slaves' MAX_STAGGER_MS
 #define ARC_ENUM_MIN_MS 30       // settle time, runEnumeration() only
-#define ARC_REARM_MS 100
+#define ARC_RELAY_MS 100
+#define ARC_CONFIRM_US 500
 #define ARC_VERIFY_TIMEOUT_MS 30
 #define ARC_MAX_COLLISION_ROUNDS 4
 

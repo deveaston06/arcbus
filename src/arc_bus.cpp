@@ -591,11 +591,13 @@ ARCAssignResult ARCBus::assignNextUnassignedSlave(uint8_t addrStart, uint8_t add
     pkt[1 + ARC_UDID_SIZE] = newAddr;
     if (transmit(ARC_ADDR_DEFAULT, pkt, sizeof(pkt)) != 0) return ARC_ASSIGN_FAILED;
 
+#ifndef ARC_NO_VERIFY
     // A colliding read matches nobody, so nobody ever answers the new address
     if (!waitForAddress(newAddr, ARC_VERIFY_TIMEOUT_MS)) {
         resetOneSlave(newAddr, udid); // best effort cleanup
         return ARC_ASSIGN_FAILED;
     }
+#endif
 
     ARCDeviceRecord &rec = _devices[_deviceCount++];
     memcpy(rec.udid, udid, ARC_UDID_SIZE);
@@ -644,7 +646,7 @@ uint8_t ARCBus::enumerateCore(uint8_t addrStart, uint8_t addrEnd, uint16_t windo
         if (alertReleased() && (uint32_t)(millis() - t0) >= minMs) break;
 
         // Late devices (second hot-plug, slow boot) still hear the arm command
-        if ((uint32_t)(millis() - lastArm) >= ARC_REARM_MS) {
+        if ((uint32_t)(millis() - lastArm) >= ARC_RELAY_MS) {
             transmit(ARC_ADDR_DEFAULT, &enableCmd, 1);
             lastArm = millis();
         }
@@ -771,7 +773,10 @@ bool ARCBus::probe(uint8_t address, uint8_t attempts) {
 bool ARCBus::waitForAddress(uint8_t address, uint16_t timeoutMs) {
     uint32_t t0 = millis();
     do {
-        if (probeOnce(address)) return true;
+        if (probeOnce(address)) {
+            delayMicroseconds(ARC_CONFIRM_US);
+            if (probeOnce(address)) return true; // a glitch ACK does not repeat
+        }
         runHook();
         delayMicroseconds(300);
     } while ((uint32_t)(millis() - t0) < timeoutMs);
