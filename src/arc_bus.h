@@ -10,7 +10,9 @@
 #define ARC_PROBE_GAP_MS     5
 #define ARC_ENUM_WINDOW_MS 800   // must exceed the slaves' MAX_STAGGER_MS
 #define ARC_ENUM_MIN_MS 30       // settle time, runEnumeration() only
-#define ARC_REARM_MS 100
+#define ARC_RELAY_MS 100
+#define ARC_NEWROUND_SETTLE_MS 2
+#define ARC_CONFIRM_US 500
 #define ARC_VERIFY_TIMEOUT_MS 30
 #define ARC_MAX_COLLISION_ROUNDS 4
 
@@ -157,7 +159,7 @@ private:
     bool probeOnce(uint8_t address);
     bool waitForAddress(uint8_t address, uint16_t timeoutMs);
     bool readUdidOnce(uint8_t out[ARC_UDID_SIZE]);
-    void armStagger(uint8_t round);
+    void sendEnableStagger(uint8_t round);
     bool alertReleased() const;
     uint8_t enumerateCore(uint8_t addrStart, uint8_t addrEnd, uint16_t windowMs, uint16_t minMs);
 

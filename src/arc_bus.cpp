@@ -598,11 +598,13 @@ ARCAssignResult ARCBus::assignNextUnassignedSlave(uint8_t addrStart, uint8_t add
     pkt[1 + ARC_UDID_SIZE] = newAddr;
     if (transmit(ARC_ADDR_DEFAULT, pkt, sizeof(pkt)) != 0) return ARC_ASSIGN_FAILED;
 
+#ifndef ARC_NO_VERIFY
     // A colliding read matches nobody, so nobody ever answers the new address
     if (!waitForAddress(newAddr, ARC_VERIFY_TIMEOUT_MS)) {
         resetOneSlave(newAddr, udid); // best effort cleanup
         return ARC_ASSIGN_FAILED;
     }
+#endif
 
     ARCDeviceRecord &rec = _devices[_deviceCount++];
     memcpy(rec.udid, udid, ARC_UDID_SIZE);
@@ -633,7 +635,7 @@ uint8_t ARCBus::enumerateCore(uint8_t addrStart, uint8_t addrEnd, uint16_t windo
 
     // Phase B: stagger devices count down their slots
     uint32_t lastArm = millis();
-    armStagger(round);
+    sendEnableStagger(round);
 
     while ((int32_t)(millis() - deadline) < 0) {
         runHook();
@@ -644,7 +646,8 @@ uint8_t ARCBus::enumerateCore(uint8_t addrStart, uint8_t addrEnd, uint16_t windo
 
         if (r == ARC_ASSIGN_FAILED) {
             if (++collisions > ARC_MAX_COLLISION_ROUNDS) break;
-            armStagger(++round); // new round reshuffles the slots
+            sendEnableStagger(++round);             // NEW ROUND: every device re-rolls its slot
+            waitMs(ARC_NEWROUND_SETTLE_MS);  // let the slaves process it before the next read
             lastArm = millis();
             deadline = lastArm + windowMs;
             continue;
@@ -654,8 +657,8 @@ uint8_t ARCBus::enumerateCore(uint8_t addrStart, uint8_t addrEnd, uint16_t windo
         if (alertReleased() && (uint32_t)(millis() - t0) >= minMs) break;
 
         // Late devices (second hot-plug, slow boot) still hear the arm command
-        if ((uint32_t)(millis() - lastArm) >= ARC_REARM_MS) {
-            armStagger(round);
+        if ((uint32_t)(millis() - lastArm) >= ARC_RELAY_MS) {
+            sendEnableStagger(round);               // RELAY: same round, only late devices react
             lastArm = millis();
         }
     }
@@ -781,7 +784,10 @@ bool ARCBus::probe(uint8_t address, uint8_t attempts) {
 bool ARCBus::waitForAddress(uint8_t address, uint16_t timeoutMs) {
     uint32_t t0 = millis();
     do {
-        if (probeOnce(address)) return true;
+        if (probeOnce(address)) {
+            delayMicroseconds(ARC_CONFIRM_US);
+            if (probeOnce(address)) return true; // a glitch ACK does not repeat
+        }
         runHook();
         delayMicroseconds(300);
     } while ((uint32_t)(millis() - t0) < timeoutMs);
@@ -810,7 +816,7 @@ bool ARCBus::readUdidOnce(uint8_t out[ARC_UDID_SIZE]) {
     return isValidUdid(out);
 }
 
-void ARCBus::armStagger(uint8_t round) {
+void ARCBus::sendEnableStagger(uint8_t round) {
     uint8_t pkt[2] = {ARC_CMD_ENABLE_STAGGER_ARP, round};
     transmit(ARC_ADDR_DEFAULT, pkt, sizeof(pkt));
 }
@@ -954,6 +960,13 @@ void ARCBus::onReceiveISR(int numBytes) {
 #endif
     _rxLen = n;
     _rxFlag = true;
+#if defined(ARC_PLATFORM_ATTINY85)
+    // New round: go quiet now, the main loop only re-arms later
+    if (n >= 2 && _rxBuf[0] == ARC_CMD_ENABLE_STAGGER_ARP &&
+        _rxBuf[1] != activeInstance->_staggerRound) {
+        activeInstance->_staggerReady = false;
+    }
+#endif
 
     if (activeInstance->_userOnReceive) {
         activeInstance->_userOnReceive(numBytes);
